@@ -205,13 +205,21 @@ def auth_required(as_admin=False):
     return decorator
 
 
-def action_is_open(action, project_id=None):
-    """Whether the project lets anyone perform ``action``."""
-    return action in ConfigServices.getattr_from_global(
+def get_not_permission_required_actions(project_id):
+    """
+    Return the actions the settings of the project allow without
+    authorization; with no project the global settings apply.
+    """
+    return ConfigServices.getattr_from_global(
         GlobalConfigs.PER_CONF.name,
         'NOT_PERMISSION_REQUIRED_ACTIONS',
         project_id=project_id,
     )
+
+
+def action_is_open(action, project_id=None):
+    """Whether the project lets anyone perform ``action``."""
+    return action in get_not_permission_required_actions(project_id)
 
 
 def action_permitted(action, user, project_ids=()):
