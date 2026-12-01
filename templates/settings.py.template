@@ -69,6 +69,14 @@ ANALYTICS_DB_PATH = '${ANALYTICS_DB_PATH}'
 # AI chat configuration
 AI_CHAT_ENABLED = '${AI_CHAT_ENABLED}'.lower() in ('1', 'true', 'yes')
 
+# The write and admin tools of the AI chat and of the MCP server. On unless
+# turned off, which leaves the chat or the server with the read tools alone.
+AI_CHAT_WRITE_TOOLS_ENABLED = '${AI_CHAT_WRITE_TOOLS_ENABLED}'.lower() not in (
+    '0',
+    'false',
+    'no',
+)
+MCP_WRITE_TOOLS_ENABLED = '${MCP_WRITE_TOOLS_ENABLED}'.lower() not in ('0', 'false', 'no')
 
 # Largest TE log tarball importruns/upload/ accepts, in bytes. A reverse proxy
 # in front of Bublik needs a matching request body limit (the nginx template
