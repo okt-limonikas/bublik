@@ -71,7 +71,9 @@ class ChartViewBuilder:
 
         y_values = y_meas_res_list.representation()['value']
         x_values = x_meas_res_list.value if x_meas_res_list else list(range(len(y_values)))
-        self.dataset = [[x, y] for x, y in zip(x_values, y_values)]
+        # An undefined (None) Y value is kept to make a gap in the line,
+        # while a point with an undefined X value has no place on the graph.
+        self.dataset = [[x, y] for x, y in zip(x_values, y_values) if x is not None]
         self.dataset.insert(0, [self.axis_x['key'], self.axis_y['key']])
 
         return self
@@ -410,15 +412,16 @@ class ReportTableBuilder:
             percentages[percentage_label] = {}
             self.formatters[percentage_label] = '%'
             for axis_x_val, point_data in points.items():
-                try:
-                    percentage = round(
-                        100 * (point_data['y_value'] / base_series[axis_x_val]['y_value'] - 1),
-                        2,
-                    )
-                except ZeroDivisionError:
-                    percentage = 'N/A'
-                except KeyError:
+                if axis_x_val not in base_series:
                     continue
+                value = point_data['y_value']
+                base_value = base_series[axis_x_val]['y_value']
+                # The gain is not defined if either value is undefined (None) or
+                # the base value is zero.
+                if value is None or base_value is None or base_value == 0:
+                    percentage = 'N/A'
+                else:
+                    percentage = round(100 * (value / base_value - 1), 2)
                 percentages[percentage_label][axis_x_val] = {'y_value': percentage}
         return percentages
 

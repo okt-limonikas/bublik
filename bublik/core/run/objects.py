@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2016-2023 OKTET Labs Ltd. All rights reserved.
 
+from collections import Counter
+
 from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist
 from django.db.models import Count
 
@@ -321,7 +323,30 @@ def add_obtained_result(iteration_result, result, verdicts=None, err=None):
         )
 
 
-def add_expected_result(
+def replace_obtained_result(iteration_result, result, verdicts=None, err=None):
+    """
+    Make the obtained result, verdicts and error of an iteration result the
+    given ones. They are left as they are if they are already the given ones,
+    as most items of a run imported again have not changed since.
+    """
+    obtained = [('verdict', verdict, serial) for serial, verdict in enumerate(verdicts or [])]
+    if result is not None:
+        obtained.append(('result', result, 0))
+    if err:
+        obtained.append(('err', err, 0))
+
+    current = MetaResult.objects.filter(
+        result=iteration_result,
+        meta__type__in=['result', 'verdict', 'err'],
+    )
+    if Counter(current.values_list('meta__type', 'meta__value', 'serial')) == Counter(obtained):
+        return
+
+    current.delete()
+    add_obtained_result(iteration_result, result, verdicts, err)
+
+
+def get_expectation(
     iteration_result,
     result,
     verdicts=None,
@@ -363,6 +388,25 @@ def add_expected_result(
         {'expectmeta_set': expect_metas},
     )
     expectation, _ = expectation_serializer.get_or_create()
+    return expectation
+
+
+def add_expected_result(
+    iteration_result,
+    result,
+    verdicts=None,
+    tag_expression=None,
+    keys=None,
+    notes=None,
+):
+    expectation = get_expectation(
+        iteration_result,
+        result,
+        verdicts,
+        tag_expression,
+        keys,
+        notes,
+    )
     expectation.results.add(iteration_result)
 
     return expectation
