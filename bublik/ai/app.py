@@ -11,6 +11,10 @@ Endpoints under ``/api/v2/chat`` (honouring ``URL_PREFIX``):
   ``provider``/``model``/``effort`` (query params) from the AG-UI ``RunAgentInput``
   body and streams its events to that request. The run itself remains a
   background task, so it persists the final transcript after disconnect/reload.
+  Sent again with a ``Last-Event-ID`` header, it starts nothing and continues
+  the stream of the run named by ``X-Run-Id`` after that event.
+* ``GET  /api/v2/chat``           joins the run named by the ``runId`` query
+  param and streams its events from the first one, or after ``Last-Event-ID``.
 * ``POST /api/v2/chat/cancel``     requests cancellation of a thread's in-flight
   run (``thread`` query param). The background run task tears itself down; a
   terminal error event is buffered so the client leaves the streaming state.
@@ -21,6 +25,8 @@ authorization in :mod:`bublik.ai.access`, run/SSE streaming in
 :mod:`bublik.ai.streaming`, and file download in :mod:`bublik.ai.downloads`.
 
 The client speaks AG-UI through a standard streaming ``POST /chat`` request.
+Every event of the stream carries its offset as the SSE ``id``, which is what a
+client hands back in ``Last-Event-ID``.
 """
 
 from __future__ import annotations
@@ -52,7 +58,13 @@ from bublik.ai.config import (
     resolve_provider_headers,
 )
 from bublik.ai.downloads import download_file
-from bublik.ai.streaming import RunOptions, spawn_run, stream_run_events
+from bublik.ai.streaming import (
+    FIRST_OFFSET,
+    RunOptions,
+    is_offset,
+    spawn_run,
+    stream_run_events,
+)
 from bublik.ai.transcript import persist_messages
 from bublik.ai.types import AiChatDeps
 from bublik.core.auth import actions_permitted_somewhere, is_admin
@@ -71,6 +83,55 @@ async def _list_models(_request: Request) -> Response:
     """Return the sanitized list of configured (or discovered) providers and models."""
     config = await sync_to_async(get_effective_ai_config)()
     return JSONResponse(public_models(config))
+
+
+def _event_stream(run_id: str, after: str) -> StreamingResponse:
+    """The SSE response carrying the events of ``run_id`` that follow ``after``."""
+    return StreamingResponse(
+        stream_run_events(run_id, after),
+        media_type='text/event-stream',
+        headers={
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no',
+        },
+    )
+
+
+async def _follow_run(request: Request, user, thread_id: str, run_id: str | None) -> Response:
+    """Stream an existing run of the user's thread to this request.
+
+    Starts after the event named by ``Last-Event-ID`` when the request has one,
+    and from the run's first event otherwise. A run is reachable only through
+    the thread it belongs to and only by the user who started it; any other id
+    reads as a run that does not exist, as does one whose buffer has expired.
+    """
+    after = request.headers.get('last-event-id') or FIRST_OFFSET
+    if after != FIRST_OFFSET and not is_offset(after):
+        return JSONResponse({'detail': '`Last-Event-ID` is not an event id.'}, status_code=422)
+    owner = await run_store.run_owner(run_id) if run_id else None
+    if owner != (thread_id, str(user.id)):
+        return JSONResponse({'detail': 'Not found.'}, status_code=404)
+    return _event_stream(run_id, after)
+
+
+async def _join_chat(request: Request) -> Response:
+    """Stream a run that is already going (or just ended) to a later request.
+
+    This is how a page opened while its thread is being answered shows the
+    answer as it is written rather than waiting for the stored transcript.
+    """
+    user = await resolve_user(request)
+    if user is None:
+        return JSONResponse({'detail': 'Authentication required.'}, status_code=401)
+    thread_id = request.query_params.get('thread')
+    run_id = request.query_params.get('runId')
+    if not thread_id or not run_id:
+        return JSONResponse(
+            {'detail': 'Query params `thread` and `runId` are required.'},
+            status_code=422,
+        )
+    return await _follow_run(request, user, thread_id, run_id)
 
 
 async def _run_chat(request: Request) -> Response:  # noqa: PLR0911 - endpoint validation exits
@@ -96,6 +157,12 @@ async def _run_chat(request: Request) -> Response:  # noqa: PLR0911 - endpoint v
         UUID(thread_id)
     except ValueError:
         return JSONResponse({'detail': 'Query param `thread` must be a UUID.'}, status_code=422)
+
+    # The same request sent again after its connection dropped: the run it
+    # started is still going (or has ended) in the background, so pick its
+    # stream up where the client lost it instead of starting a second run.
+    if 'last-event-id' in request.headers:
+        return await _follow_run(request, user, thread_id, request.headers.get('x-run-id'))
 
     # Resolve the model entry up front: reject unknown providers/models/efforts
     # with a clear 422 and normalize `effort` (fall back to the configured
@@ -213,15 +280,7 @@ async def _run_chat(request: Request) -> Response:  # noqa: PLR0911 - endpoint v
         await run_store.finish_run(run_id, 'error')
         return JSONResponse({'detail': 'Unable to start the chat run.'}, status_code=500)
 
-    return StreamingResponse(
-        stream_run_events(run_id),
-        media_type='text/event-stream',
-        headers={
-            'Cache-Control': 'no-cache',
-            'Connection': 'keep-alive',
-            'X-Accel-Buffering': 'no',
-        },
-    )
+    return _event_stream(run_id, FIRST_OFFSET)
 
 
 async def _cancel_chat(request: Request) -> Response:
@@ -258,7 +317,7 @@ CHAT_EXCEPTION_HANDLERS = {UserTokenError: refused_token_response}
 
 
 def build_chat_routes() -> list[Route]:
-    """Build the chat model-listing, run, cancellation and file routes."""
+    """Build the chat model-listing, run, join, cancellation and file routes."""
     base = _chat_base_path()
     return [
         Route(f'{base}/models', _list_models, methods=['GET'], name='chat-models'),
@@ -270,4 +329,5 @@ def build_chat_routes() -> list[Route]:
             name='chat-file-download',
         ),
         Route(base, _run_chat, methods=['POST'], name='chat-run'),
+        Route(base, _join_chat, methods=['GET'], name='chat-join'),
     ]

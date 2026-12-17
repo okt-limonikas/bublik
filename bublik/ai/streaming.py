@@ -4,9 +4,11 @@
 Run lifecycle and live Server-Sent-Events delivery for the chat endpoint.
 
 A chat run executes in a background task decoupled from the HTTP request that
-started it. Redis bridges that task to the original POST response only; a
-reloaded page does not replay the live event stream and instead reads the
-persisted thread.
+started it. Redis bridges that task to every response that follows the run, and
+each event goes out tagged with its offset in the run's buffer. A client whose
+connection dropped asks for the events after the last offset it saw, and a
+reloaded page joins the run from its first event, so both end up with the whole
+stream.
 
 The thread is persisted however the run ends. On a clean finish that is
 Pydantic AI's ``on_complete`` result; on cancellation or failure it is the
@@ -21,6 +23,7 @@ import asyncio
 import contextlib
 from dataclasses import dataclass, field
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from ag_ui.core import RunErrorEvent
@@ -66,6 +69,17 @@ logger = logging.getLogger(__name__)
 _STREAM_BLOCK_MS = 15000
 # How often a live run polls Redis for its own cancellation flag.
 _CANCEL_POLL_S = 0.5
+
+# The offset before a run's first event: reading after it yields the whole run.
+FIRST_OFFSET = '0'
+# An event offset as handed to clients (a Redis Stream entry id).
+_OFFSET_RE = re.compile(r'\d+-\d+')
+
+
+def is_offset(value: str) -> bool:
+    """Whether ``value`` is an offset this module handed out with an event."""
+    return _OFFSET_RE.fullmatch(value) is not None
+
 
 # Strong references to in-flight background runs so the event loop does not
 # garbage-collect them while they stream (they are not awaited by any request).
@@ -209,6 +223,19 @@ async def produce_run(
                 RunErrorEvent(message='Run cancelled.', code='cancelled')
             )
             await run_store.append_event(run_id, error, deps.thread_id)
+        elif status != 'finished':
+            # The failure happened outside the agent (which reports its own), so
+            # the buffer has no terminal event yet. A client that can resume
+            # takes a stream ending without one for a dropped connection and
+            # asks for the rest; tell it the run is over. Like the persistence
+            # below, this must not keep finish_run from releasing the thread.
+            try:
+                error = EventEncoder().encode(
+                    RunErrorEvent(message='The run failed.', code='error')
+                )
+                await run_store.append_event(run_id, error, deps.thread_id)
+            except Exception:
+                logger.exception('failed to report the failure of run %s', run_id)
         if status != 'finished':
             # on_complete never ran, so nothing has been written for this turn.
             # Persist what the model produced before the interruption; failing
@@ -241,14 +268,19 @@ def spawn_run(
     task.add_done_callback(_background_runs.discard)
 
 
-async def stream_run_events(run_id: str) -> AsyncIterator[str]:
-    """Yield the events for the POST request that created ``run_id``.
+async def stream_run_events(run_id: str, after: str = FIRST_OFFSET) -> AsyncIterator[str]:
+    """Yield the events of ``run_id`` that follow the offset ``after``, to its end.
 
-    The stream starts at the beginning to cover events emitted between spawning
-    the background task and opening the HTTP response body. This is not a
-    reconnect API: the run id is never exposed as a later subscription target.
+    From the start by default, which is what the request that started the run
+    needs (it covers events emitted between spawning the background task and
+    opening the response body) and what a request joining the run later needs.
+    A request resuming after a dropped connection passes the last offset it was
+    given.
+
+    Each event carries its offset as the SSE ``id``. The offset is the event's
+    Redis Stream id, so no separate counter has to be kept in step with it.
     """
-    last_id = '0'
+    last_id = after
     while True:
         entries = await run_store.read(run_id, last_id, _STREAM_BLOCK_MS)
         if not entries:
@@ -264,4 +296,4 @@ async def stream_run_events(run_id: str) -> AsyncIterator[str]:
                 return
             data = fields.get(run_store.DATA_FIELD)
             if data is not None:
-                yield data
+                yield f'id: {entry_id}\n{data}'

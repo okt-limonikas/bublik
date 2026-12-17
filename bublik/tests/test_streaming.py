@@ -3,10 +3,10 @@
 """
 Unit tests for the chat run lifecycle (:mod:`bublik.ai.streaming`).
 
-Focused on cancellation and live POST delivery: a run whose event stream is
-wedged must still be interruptible, and the original request receives its
-events while a reloaded page reads only the final persisted transcript. Backed
-by ``fakeredis`` like :mod:`bublik.tests.test_run_store`.
+Focused on cancellation and live delivery: a run whose event stream is wedged
+must still be interruptible, every run ends with an event that says so, and a
+request receives the run's events from the start or after the offset it names.
+Backed by ``fakeredis`` like :mod:`bublik.tests.test_run_store`.
 """
 
 from __future__ import annotations
@@ -149,6 +149,59 @@ class ProduceRunCancelTest(IsolatedAsyncioTestCase):
         entries = await self._drain('run2')
         _last_id, last_fields = entries[-1]
         self.assertEqual(last_fields.get(run_store.EOT_FIELD), 'finished')
+        # Nothing is added to what the agent itself emitted.
+        datas = [f[run_store.DATA_FIELD] for _id, f in entries if run_store.DATA_FIELD in f]
+        self.assertEqual(datas, ['data: a\n\n', 'data: b\n\n'])
+
+    async def test_run_failing_outside_the_agent_ends_with_an_error_event(self):
+        async def stream():
+            yield 'data: a\n\n'
+            msg = 'redis went away'
+            raise RuntimeError(msg)
+
+        await run_store.register_run('run3', 'thread3', 7)
+        adapter = _StubAdapter(stream)
+        deps = AiChatDeps(thread_id='thread3', user_id=7, run_id='run3')
+
+        with mock.patch.object(streaming, 'persist_messages', mock.AsyncMock()):
+            await streaming.produce_run(
+                adapter, _StubAgent(), 'run3', deps, streaming.RunOptions()
+            )
+
+        self.assertEqual(await run_store.run_status('run3'), 'error')
+        entries = await self._drain('run3')
+        datas = [f[run_store.DATA_FIELD] for _id, f in entries if run_store.DATA_FIELD in f]
+        # A client able to resume reads a stream without a terminal event as a
+        # dropped connection, so the failure has to be the last thing it is told.
+        self.assertEqual(datas[0], 'data: a\n\n')
+        self.assertEqual(len(datas), 2)
+        self.assertIn('"type":"RUN_ERROR"', datas[1])
+        self.assertIn('The run failed.', datas[1])
+        _last_id, last_fields = entries[-1]
+        self.assertEqual(last_fields.get(run_store.EOT_FIELD), 'error')
+
+    async def test_failure_is_still_recorded_when_it_cannot_be_reported(self):
+        async def stream():
+            msg = 'provider blew up'
+            raise RuntimeError(msg)
+            yield ''  # pragma: no cover - never reached
+
+        await run_store.register_run('run4', 'thread4', 7)
+        adapter = _StubAdapter(stream)
+        deps = AiChatDeps(thread_id='thread4', user_id=7, run_id='run4')
+
+        with mock.patch.object(
+            streaming, 'persist_messages', mock.AsyncMock()
+        ), mock.patch.object(
+            run_store, 'append_event', mock.AsyncMock(side_effect=RuntimeError('no redis'))
+        ):
+            await streaming.produce_run(
+                adapter, _StubAgent(), 'run4', deps, streaming.RunOptions()
+            )
+
+        # The thread is released: it is not left looking as if it were answering.
+        self.assertEqual(await run_store.run_status('run4'), 'error')
+        self.assertIsNone(await run_store.active_run_async('thread4'))
 
 
 class ProduceRunPartialPersistTest(IsolatedAsyncioTestCase):
@@ -250,26 +303,97 @@ class StreamRunEventsTest(IsolatedAsyncioTestCase):
         # (and discovers EOT) promptly instead of waiting for the 15 s default.
         self._orig_block = streaming._STREAM_BLOCK_MS  # type: ignore[attr-defined]
         streaming._STREAM_BLOCK_MS = 100  # type: ignore[attr-defined]
+        # fakeredis answers a blocking XREAD at once without giving the event
+        # loop a turn, so a reader waiting for more events would spin and starve
+        # the writer. Block as Redis does: on an empty read, wait and look again.
+        real_read = run_store.read
+
+        async def read(run_id, last_id, block_ms):
+            entries = await real_read(run_id, last_id, block_ms)
+            if not entries:
+                await asyncio.sleep(block_ms / 1000)
+                entries = await real_read(run_id, last_id, block_ms)
+            return entries
+
+        patcher = mock.patch.object(run_store, 'read', read)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         streaming._STREAM_BLOCK_MS = self._orig_block  # type: ignore[attr-defined]
         run_store._aredis = None
         run_store._sredis = None
 
-    async def _collect(self, run_id):
-        return [chunk async for chunk in streaming.stream_run_events(run_id)]
+    async def _collect(self, run_id, *args):
+        return [chunk async for chunk in streaming.stream_run_events(run_id, *args)]
 
-    async def test_streams_all_events_for_the_run_that_started_the_request(self):
-        """The direct POST stream drains this run and stops at its sentinel."""
+    async def _finished_run(self):
+        """A finished run of three events; returns their offsets."""
         await run_store.register_run('run1', 't1', 7)
-        await run_store.append_event('run1', 'data: first\n\n')
-        await run_store.append_event('run1', 'data: second\n\n')
+        for name in ('first', 'second', 'third'):
+            await run_store.append_event('run1', f'data: {name}\n\n')
         await run_store.finish_run('run1', 'finished')
+        entries = await run_store.read('run1', '0', 1)
+        return [entry_id for entry_id, fields in entries if run_store.DATA_FIELD in fields]
+
+    async def test_streams_all_events_from_the_start(self):
+        """A stream read from the start drains the run and stops at its sentinel."""
+        first, second, third = await self._finished_run()
 
         self.assertEqual(
             await self._collect('run1'),
-            ['data: first\n\n', 'data: second\n\n'],
+            [
+                f'id: {first}\ndata: first\n\n',
+                f'id: {second}\ndata: second\n\n',
+                f'id: {third}\ndata: third\n\n',
+            ],
         )
+
+    async def test_resumes_after_the_offset_it_is_given(self):
+        first, second, third = await self._finished_run()
+
+        self.assertEqual(
+            await self._collect('run1', first),
+            [f'id: {second}\ndata: second\n\n', f'id: {third}\ndata: third\n\n'],
+        )
+        # Nothing is left after the last event: the stream just ends.
+        self.assertEqual(await self._collect('run1', third), [])
+
+    async def test_offsets_handed_out_are_offsets_it_accepts(self):
+        for offset in await self._finished_run():
+            self.assertTrue(streaming.is_offset(offset), offset)
+
+    async def test_resume_waits_for_events_still_to_come(self):
+        await run_store.register_run('run1', 't1', 7)
+        await run_store.append_event('run1', 'data: first\n\n')
+        entries = await run_store.read('run1', '0', 1)
+        first = entries[0][0]
+
+        collecting = asyncio.ensure_future(self._collect('run1', first))
+        await asyncio.sleep(0.05)
+        self.assertFalse(collecting.done())
+        await run_store.append_event('run1', 'data: second\n\n')
+        await run_store.finish_run('run1', 'finished')
+
+        chunks = [c for c in await asyncio.wait_for(collecting, 5) if not c.startswith(':')]
+        self.assertEqual(len(chunks), 1)
+        self.assertTrue(chunks[0].endswith('\ndata: second\n\n'))
+
+
+class OffsetTest(IsolatedAsyncioTestCase):
+    async def test_only_stream_entry_ids_are_offsets(self):
+        self.assertTrue(streaming.is_offset('1794744588148-0'))
+        for value in (
+            '',
+            '0',
+            '-1',
+            '$',
+            '1794744588148',
+            '1794744588148-0\n',
+            '1-0 2-0',
+            'a-b',
+        ):
+            self.assertFalse(streaming.is_offset(value), value)
 
 
 class RunOptionsModelSettingsTest(IsolatedAsyncioTestCase):

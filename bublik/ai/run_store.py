@@ -6,7 +6,10 @@ Redis-backed store for resumable AI chat runs.
 A chat run is executed in a background task (see :mod:`bublik.ai.app`) that is
 decoupled from the HTTP request that started it, so it keeps going when the
 client navigates away or reloads. Every AG-UI SSE event is appended to a Redis
-Stream, which bridges the background task to its original POST response.
+Stream, which bridges the background task to every response that follows the
+run: the POST that started it, the same POST retried after a dropped
+connection, and a later request joining the run. A stream entry's id is the
+event's offset, so any of them can start after the last event it delivered.
 
 Because the app is served by several uvicorn workers, the background task and
 its POST response may run on different workers, so Redis is their shared bus.
@@ -44,6 +47,10 @@ DATA_FIELD = 'data'
 
 class ConcurrentRunError(Exception):
     """Raised by :func:`register_run` when a thread already has an active run."""
+
+
+class RunIdInUseError(ConcurrentRunError):
+    """Raised by :func:`register_run` for a run id that names an existing run."""
 
 
 # How long a run's event buffer / active-run pointer live (seconds). Covers
@@ -111,7 +118,10 @@ async def register_run(run_id: str, thread_id: str, user_id: int) -> None:
 
     Raises ``ConcurrentRunError`` when the thread already has a run in progress,
     so ``_run_chat`` can return ``409`` instead of silently orphaning the earlier
-    run.
+    run, and its subclass ``RunIdInUseError`` when ``run_id`` is already taken.
+    The id comes from the client and is what a run's events are read by, so a
+    second run under it would write into the first one's buffer and hand that
+    buffer to whoever registered last.
     """
     client = _client()
     thread_key = _thread_key(thread_id)
@@ -119,13 +129,16 @@ async def register_run(run_id: str, thread_id: str, user_id: int) -> None:
     while True:
         async with client.pipeline(transaction=True) as pipe:
             try:
-                await pipe.watch(thread_key)
+                await pipe.watch(thread_key, meta_key)
+                if await pipe.exists(meta_key):
+                    msg = f'Run id {run_id} is already in use.'
+                    raise RunIdInUseError(msg)
                 existing_run_id = await pipe.get(thread_key)
                 if existing_run_id:
                     existing_meta_key = _meta_key(existing_run_id)
                     await pipe.watch(existing_meta_key)
                     existing_status = await pipe.hget(existing_meta_key, 'status')
-                    if existing_status == 'running' and existing_run_id != run_id:
+                    if existing_status == 'running':
                         msg = (
                             f'Thread {thread_id} already has an active run '
                             f'{existing_run_id}; rejecting concurrent run {run_id}.'
@@ -236,6 +249,17 @@ async def active_run_async(thread_id: str) -> str | None:
 async def run_status(run_id: str) -> str | None:
     """The run's status (``running``/``finished``/``error``), or ``None`` if expired."""
     return await _client().hget(_meta_key(run_id), 'status')
+
+
+async def run_owner(run_id: str) -> tuple[str, str] | None:
+    """The ``(thread_id, user_id)`` a run was registered with, or ``None`` if unknown.
+
+    Both are strings, as Redis returns them.
+    """
+    thread_id, user_id = await _client().hmget(_meta_key(run_id), 'thread_id', 'user_id')
+    if thread_id is None or user_id is None:
+        return None
+    return thread_id, user_id
 
 
 def active_run(thread_id: str) -> str | None:

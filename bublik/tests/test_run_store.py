@@ -77,6 +77,33 @@ class RunStoreTest(IsolatedAsyncioTestCase):
         self.assertEqual(await run_store.run_status(winner), 'running')
         self.assertIsNone(await run_store.run_status(loser))
 
+    async def test_register_rejects_a_run_id_already_in_use(self):
+        await run_store.register_run('run1', 'thread1', 7)
+        await run_store.append_event('run1', 'event-a')
+        await run_store.finish_run('run1', 'finished')
+
+        # Neither the same thread nor another user's may start a run under it:
+        # the buffer it would write into, and be handed, is the first run's.
+        with self.assertRaises(run_store.RunIdInUseError):
+            await run_store.register_run('run1', 'thread1', 7)
+        with self.assertRaises(run_store.RunIdInUseError):
+            await run_store.register_run('run1', 'thread2', 8)
+
+        self.assertEqual(await run_store.run_owner('run1'), ('thread1', '7'))
+        self.assertEqual(await run_store.run_status('run1'), 'finished')
+        self.assertIsNone(await run_store.get_thread_run('thread2'))
+
+    async def test_run_id_in_use_is_reported_as_a_concurrent_run(self):
+        # `_run_chat` answers both with 409.
+        self.assertTrue(issubclass(run_store.RunIdInUseError, run_store.ConcurrentRunError))
+
+    async def test_run_owner_of_a_registered_run(self):
+        await run_store.register_run('run1', 'thread1', 7)
+        self.assertEqual(await run_store.run_owner('run1'), ('thread1', '7'))
+
+    async def test_run_owner_of_an_unknown_run_is_none(self):
+        self.assertIsNone(await run_store.run_owner('does-not-exist'))
+
     async def test_append_then_read_returns_events_in_order(self):
         await run_store.register_run('run1', 'thread1', 7)
         await run_store.append_event('run1', 'event-a')
