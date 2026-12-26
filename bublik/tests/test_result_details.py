@@ -4,7 +4,7 @@
 from django.test import TestCase
 
 from bublik.core.result.services import ResultService
-from bublik.core.run.stats import generate_result_details
+from bublik.core.run.stats import generate_result_details, generate_results_details
 from bublik.data import models
 from bublik.tests import classification_data as data
 
@@ -29,6 +29,27 @@ class ResultDetailsTest(TestCase):
     def test_verdicts_go_in_order_of_serials(self):
         details = generate_result_details(self.result_row)
         assert details['obtained_result']['verdicts'] == ['First', 'Second']
+
+    def test_objective_is_given_as_saved(self):
+        objective = 'Ping the peer.\n\n- direct \u2014 `ping`;\n- routed.'
+        models.MetaResult.objects.create(
+            result=self.result_row,
+            meta=data.meta('objective', objective),
+        )
+        details = ResultService.get_result_details(self.result_row.id)
+        assert details['objective'] == objective
+
+    def test_objective_is_empty_for_result_without_one(self):
+        details = ResultService.get_result_details(self.result_row.id)
+        assert details['objective'] == ''
+
+    def test_objective_is_not_given_in_list_of_results(self):
+        models.MetaResult.objects.create(
+            result=self.result_row,
+            meta=data.meta('objective', 'Ping the peer.'),
+        )
+        (details,) = generate_results_details([self.result_row])
+        assert 'objective' not in details
 
     def test_verdicts_given_with_artifacts_go_in_order_of_serials(self):
         metas = ResultService.get_result_artifacts_and_verdicts(self.result_row.id)

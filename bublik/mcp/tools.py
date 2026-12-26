@@ -219,8 +219,8 @@ async def get_result_details(result_id: int) -> dict:
         result_id: The ID of the test result
 
     Returns:
-        Dictionary with full result details: the obtained result with its
-        verdicts, the expected results, the artifacts, and `issues`: the stamps
+        Dictionary with full result details: the objective, the obtained result
+        with its verdicts, the expected results, the artifacts, and `issues`: the stamps
         the result carries, each with the issue, the rule's category and
         disposition and the stamp id (rule_result_id), and
         `effective_expected`: whether the result counts as expected once an

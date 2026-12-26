@@ -714,7 +714,18 @@ def generate_results_details(test_results):
 
 
 def generate_result_details(test_result):
-    return generate_results_details([test_result])[0]
+    details = generate_results_details([test_result])[0]
+    # Given for a single result only: in a list the iterations of a test
+    # would repeat the same text. The metas are prefetched above.
+    details['objective'] = next(
+        (
+            meta_result.meta.value or ''
+            for meta_result in test_result.meta_results.all()
+            if meta_result.meta.type == 'objective'
+        ),
+        '',
+    )
+    return details
 
 
 def get_run_status(run):
